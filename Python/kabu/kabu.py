@@ -301,12 +301,21 @@ def check_holding(df, buy: float) -> dict:
         why.append(f"買値から{STOP_LOSS:.0%}以上下落(損切り)")
     if last < ma25:
         why.append("25日平均を下回った")
+    close = df["Close"]
+    from_high = float(last / close.tail(250).max() - 1) if len(close) >= 200 else None
+    vs_half = float(last / close.iloc[-126] - 1) if len(close) >= 126 else None
+    # 売り検討ではないが気をつけたい点(25日平均が75日平均より下=中期も下向き)
+    note = "中期も下向き" if len(close) >= 75 and ma25 < close.tail(75).mean() else ""
+    verdict = "【売り検討】" + "、".join(why) if why else "保有継続"
+    if note:
+        verdict += f"(注意: {note})" if not why else f" / 注意: {note}"
     return {
         "date": df.index[-1],
         "close": last,
         "diff": last - buy,
         "rate": last / buy - 1,
-        "verdict": "【売り検討】" + "、".join(why) if why else "保有継続",
+        "verdict": verdict,
+        "trend": trend_text(from_high, vs_half),
     }
 
 
@@ -337,7 +346,8 @@ def sell_signals(data: dict, names: dict, holdings: pd.DataFrame) -> list:
         out.append(
             f"{label}: {h['verdict']}\n"
             f"     買値{price_text(buy)}円 → 終値{price_text(h['close'])}円({h['date']:%m/%d})\n"
-            f"     1株 {yen(h['diff'])}({h['rate']:+.1%}) / {shares:,}株で {yen(h['diff'] * shares)}")
+            f"     1株 {yen(h['diff'])}({h['rate']:+.1%}) / {shares:,}株で {yen(h['diff'] * shares)}\n"
+            f"     長い目で見ると: {h['trend']}")
     return out
 
 
@@ -683,7 +693,8 @@ class App:
         self.hold_view = self.table(page2, [
             ("code", "コード", 60), ("name", "銘柄", 150), ("price", "買値", 80), ("shares", "株数", 60),
             ("close", "終値(日付)", 110), ("diff", "損益(1株)", 140),
-            ("total", "損益(合計)", 100), ("verdict", "判定", 340)])
+            ("total", "損益(合計)", 100), ("trend", "年高値比・半年前比", 170),
+            ("verdict", "判定", 420)])
         # 日本の株の表示に合わせて、プラスは赤、マイナスは青
         self.hold_view.tag_configure("plus", foreground="#c00000")
         self.hold_view.tag_configure("minus", foreground="#0050c0")
@@ -800,19 +811,20 @@ class App:
         self.hold_view.delete(*self.hold_view.get_children())
         for code, (price, shares) in load_holdings().items():
             h = check_holding(self.data.get(code), price) if self.data else None
-            close = diff = total = "-"
+            close = diff = total = trend = "-"
             verdict, tags = "「点数を更新」で表示します", ()
             if h:
                 close = f"{price_text(h['close'])} ({h['date']:%m/%d})"
                 diff = f"{yen(h['diff'])} ({h['rate']:+.1%})"
                 total = yen(h["diff"] * shares)
                 verdict = h["verdict"]
+                trend = h["trend"]
                 tags = ("plus",) if h["diff"] > 0 else ("minus",) if h["diff"] < 0 else ()
             elif self.data:
                 verdict = "データが取れず判定できません"
             self.hold_view.insert("", "end", iid=code, tags=tags, values=(
                 code, self.names.get(code, ""), price_text(price), f"{shares:,}",
-                close, diff, total, verdict))
+                close, diff, total, trend, verdict))
 
     def register(self, code, initial=None):
         title = f"{code} {self.names.get(code, '')}"
