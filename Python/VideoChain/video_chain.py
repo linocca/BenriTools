@@ -81,7 +81,7 @@ def console_write(line, inline=False):
 
 VIDEO_EXTS = {
     ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".wmv", ".mts", ".m2ts",
-    ".flv", ".webm", ".mpg", ".mpeg", ".ts", ".3gp", ".asf",
+    ".flv", ".webm", ".mpg", ".mpeg", ".ts", ".3gp", ".asf", ".vob",
 }
 
 CFR_FPS_CHOICES = ["自動(最多fps)", "23.976", "24", "25", "29.97", "30", "50", "59.94", "60"]
@@ -223,6 +223,15 @@ def video_opts(label, quality, preset):
     if name == "h264_qsv":
         return ["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", q]
     return ["-c:v", "libx264", "-preset", preset, "-crf", q]
+
+
+# DVD のメニュー用 VOB（VIDEO_TS.VOB、VTS_xx_0.VOB）
+DVD_MENU_RE = re.compile(r"(VIDEO_TS|VTS_\d\d_0)\.VOB", re.IGNORECASE)
+
+
+def all_vob(infos):
+    """リストが VOB だけなら True（まとめて変換する方式を使う）。"""
+    return bool(infos) and all(i["path"].lower().endswith(".vob") for i in infos)
 
 
 def natural_key(s):
@@ -754,8 +763,9 @@ class VideoChainApp(ttk.Frame):
         has_items = bool(self.tree.get_children())
         r = self.check_result
         self.btn_check.configure(state="normal" if has_items else "disabled")
+        vob = all_vob(self.ordered_infos())
         self.btn_concat.configure(
-            state="normal" if (r and r["ok"]) else "disabled")
+            state="normal" if (vob or (r and r["ok"])) else "disabled")
         self.btn_cfr.configure(
             state="normal" if (r and not r["ok"] and r["cfr_fixable"]) else "disabled")
 
@@ -766,7 +776,9 @@ class VideoChainApp(ttk.Frame):
     def _reset_check(self):
         """リストの中身が変わったらチェック結果を破棄して①の状態に戻す。"""
         self.check_result = None
-        if self.tree.get_children():
+        if all_vob(self.ordered_infos()):
+            self._set_status("VOB のみ － [連結] で1本の動画に変換できます", "#0a7a28")
+        elif self.tree.get_children():
             self._set_status("未チェック － [連結チェック] を押してください")
         else:
             self._set_status("フォルダを選択してください")
@@ -787,6 +799,7 @@ class VideoChainApp(ttk.Frame):
         self._log("【使う順番】")
         self._log("  ① フォルダを選ぶ → ② [連結チェック]")
         self._log("  ③ NG なら [CFR] → 自動で再チェック → ④ OK なら [連結]")
+        self._log("  ※ VOB だけのリストは、チェックなしで [連結] を押せます。")
         self._log("  ※ ボタンにマウスを乗せると説明が出ます。CFR の意味は「？」ボタン。")
         self._log("")
         self._log("GPU エンコーダを確認中...")
@@ -839,6 +852,11 @@ class VideoChainApp(ttk.Frame):
                 if os.path.isfile(p) and os.path.splitext(f)[1].lower() in VIDEO_EXTS:
                     paths.append(p)
 
+        menus = [p for p in paths if DVD_MENU_RE.fullmatch(os.path.basename(p))]
+        if menus:
+            paths = [p for p in paths if p not in menus]
+            self._log("DVD のメニュー用 VOB は除外しました: "
+                      + "、".join(os.path.basename(p) for p in menus))
         paths.sort(key=lambda p: natural_key(os.path.relpath(p, folder)))
         if not paths:
             self._log("動画ファイルが見つかりませんでした。")
@@ -1308,7 +1326,8 @@ class VideoChainApp(ttk.Frame):
     # ---------------- ③ 連結 ----------------
 
     def do_concat(self):
-        if not (self.check_result and self.check_result["ok"]):
+        vob = all_vob(self.ordered_infos())
+        if not vob and not (self.check_result and self.check_result["ok"]):
             messagebox.showwarning("VideoChain", "先に [連結チェック] を実行してください。")
             return
         out = self.output_var.get().strip()
@@ -1322,7 +1341,10 @@ class VideoChainApp(ttk.Frame):
         if os.path.exists(out) and not messagebox.askokcancel(
                 "上書き確認", f"既に存在します。上書きしますか？\n{out}"):
             return
-        self._start(self._concat_worker, out, True)
+        if vob:
+            self._start(self._vob_worker, out)
+        else:
+            self._start(self._concat_worker, out, True)
 
     def _concat_worker(self, infos, out, use_copy):
         total = sum(i["duration"] or 0 for i in infos)
@@ -1338,6 +1360,48 @@ class VideoChainApp(ttk.Frame):
             size = os.path.getsize(out) / (1024 ** 2)
             self._log(f"○ 完了: {out} ({size:.1f} MB)")
             self.msgq.put(("info", f"連結が完了しました。\n\n{out}"))
+        self.msgq.put(("done", None))
+
+    def _vob_worker(self, infos, out):
+        """VOB を先につないでから、1回のエンコードで変換する。
+
+        1本ずつ変換してから連結するより、つなぎ目が乱れにくい。
+        """
+        total = sum(i["duration"] or 0 for i in infos)
+        rate = fps_arg(self._target_fps(infos))
+        filters = []
+        if any(i.get("interlaced") for i in infos):
+            filters.append("yadif=0:-1:0")
+        # DVD の横長画素は正方形に直す
+        filters.append("scale=trunc(iw*sar/2)*2:ih:flags=lanczos,setsar=1")
+        if not self.settings["res_choice"].startswith("自動"):
+            W, H = self._target_size(infos)
+            filters.append(
+                f"scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2")
+        filters.append("format=yuv420p")
+
+        self._log("")
+        self._log(f"=== VOB をまとめて変換 {len(infos)} 件 / {fmt_duration(total)} ===")
+        os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
+
+        args = ["-fflags", "+genpts",
+                "-analyzeduration", "100M", "-probesize", "100M",
+                "-i", "concat:" + "|".join(i["path"] for i in infos),
+                "-map", "0:v:0", "-map", "0:a?",  # 音声は全部残す
+                "-vf", ",".join(filters)]
+        args += cfr_option() + ["-r", rate]
+        args += video_opts(self.settings["encoder"], self.settings["quality"],
+                           self.settings["preset"])
+        args += ["-af", "aresample=async=1", "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+        if out.lower().endswith(".mp4"):
+            args += ["-movflags", "+faststart"]
+        args.append(out)
+
+        if self._run_ffmpeg(args, total, "VOB 変換") and not self.cancel_flag:
+            size = os.path.getsize(out) / (1024 ** 2)
+            self._log(f"○ 完了: {out} ({size:.1f} MB)")
+            self.msgq.put(("info", f"変換が完了しました。\n\n{out}"))
         self.msgq.put(("done", None))
 
     def _concat_copy(self, infos, out, total):
