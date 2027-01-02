@@ -146,12 +146,15 @@ def detect_gpu(ffmpeg):
     return None
 
 
-def build_command(ffmpeg, src, dst, crf, fix_sync, encoder="libx264", fast=False):
+def build_command(ffmpeg, src, dst, crf, fix_sync, encoder="libx264", fast=False,
+                  light_seek=True):
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-n", "-i", str(src),
            *video_args(encoder, crf, fast),
            "-fpsmax", "60",  # 古い動画の異常なフレームレート対策
            "-vf", "yadif=deint=interlaced,scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]
+           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+    if light_seek:
+        cmd += ["-g", "30"]  # キーフレームを細かくしてシークを軽くする
     if fix_sync:
         cmd += ["-fps_mode", "cfr", "-af", "aresample=async=1"]
     return cmd + ["-progress", "pipe:1", "-nostats", str(dst)]
@@ -165,7 +168,7 @@ class App(BaseTk):
         self.icon = tk.PhotoImage(data=ICON_PNG)
         self.iconphoto(True, self.icon)
         self.title("動画 → MP4 変換ツール")
-        self.geometry("680x590")
+        self.geometry("680x615")
         self.files = []
         self.proc = None
         self.worker = None
@@ -216,6 +219,10 @@ class App(BaseTk):
         self.fast = tk.BooleanVar(value=True)
         ttk.Checkbutton(opt, text="速度優先", variable=self.fast).grid(
             row=5, column=1, sticky="w", padx=4)
+
+        self.light_seek = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opt, text="シークを軽くする", variable=self.light_seek).grid(
+            row=6, column=1, sticky="w", padx=4)
 
         bar = ttk.Frame(self, padding=(8, 0))
         bar.pack(fill="x")
@@ -295,11 +302,12 @@ class App(BaseTk):
         self.cancel.clear()
         self.set_running(True)
         args = (ffmpeg, list(self.files), outdir,
-                QUALITY[self.quality.get()], self.fix_sync.get(), self.use_gpu.get(), self.fast.get())
+                QUALITY[self.quality.get()], self.fix_sync.get(), self.use_gpu.get(), self.fast.get(),
+                self.light_seek.get())
         self.worker = threading.Thread(target=self.convert_all, args=args, daemon=True)
         self.worker.start()
 
-    def convert_all(self, ffmpeg, files, outdir, crf, fix_sync, use_gpu, fast):
+    def convert_all(self, ffmpeg, files, outdir, crf, fix_sync, use_gpu, fast, light_seek):
         """別スレッドで実行。画面の更新は events 経由で行う。"""
         ok = 0
         gpu = None
@@ -318,14 +326,16 @@ class App(BaseTk):
                 dst = unique_path(folder / f"{src.stem}.mp4", src)
                 existed = dst.exists()
                 code, tail = self.run_ffmpeg(
-                    build_command(ffmpeg, src, dst, crf, fix_sync, gpu or "libx264", fast),
+                    build_command(ffmpeg, src, dst, crf, fix_sync, gpu or "libx264", fast,
+                                  light_seek),
                     i, len(files))
                 if code != 0 and gpu and not self.cancel.is_set():
                     self.events.put(("log", f"GPUで失敗したのでCPUで再試行: {src.name}"))
                     if not existed:
                         dst.unlink(missing_ok=True)
                     code, tail = self.run_ffmpeg(
-                        build_command(ffmpeg, src, dst, crf, fix_sync, fast=fast),
+                        build_command(ffmpeg, src, dst, crf, fix_sync, fast=fast,
+                                      light_seek=light_seek),
                         i, len(files))
                 if code == 0 and not self.cancel.is_set():
                     ok += 1
