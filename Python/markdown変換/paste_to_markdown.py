@@ -7,9 +7,10 @@ Copilotなどからコピーしたリッチテキスト＝HTML）をMarkdownに
 変換するための、Windows専用の簡易GUIツールです。
 
 ■ 事前準備（初回のみ、コマンドプロンプトで実行）
-    pip install pywin32 markdownify beautifulsoup4 markdown
+    pip install pywin32 markdownify beautifulsoup4 markdown openpyxl
     （PDF出力には markdown が必要です。ブラウザは Windows標準の Edge、
       または Chrome を自動で探して使います。追加インストールは不要です）
+    （Excel出力には openpyxl が必要です）
 
 ■ 使い方
     1) 変換したい文章をコピーしておく
@@ -27,6 +28,8 @@ Copilotなどからコピーしたリッチテキスト＝HTML）をMarkdownに
        「.mdで保存」でファイルに保存、
        「PDFで保存」で出力欄のMarkdownをPDFにして保存できます。
        （出力欄を手で直してからPDF化してもOKです）
+       「Excelで保存」で出力欄のMarkdownを .xlsx にできます。
+       表は1つずつ別シート（表1、表2…）、表以外の文章は「本文」シートに入ります。
 
     直接、下の「入力」欄にテキストを貼り付けて
     「入力欄のテキストを変換」ボタンで変換することもできます
@@ -38,6 +41,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -63,6 +67,15 @@ try:
     HAVE_MARKDOWN_LIB = True
 except ImportError:
     HAVE_MARKDOWN_LIB = False
+
+# --- Excel出力用。無ければExcel保存だけ使えなくする ---
+try:
+    from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    HAVE_OPENPYXL = True
+except ImportError:
+    HAVE_OPENPYXL = False
 
 
 # =========================================================
@@ -358,6 +371,141 @@ def markdown_to_pdf(md_text, pdf_path):
 
 
 # =========================================================
+# Markdown → Excel（openpyxl利用）
+# =========================================================
+TABLE_SEPARATOR_CELL = re.compile(r":?-+:?")
+NUMBER_PATTERN = re.compile(r"-?([1-9]\d{0,2}(,\d{3})+|[1-9]\d*|0)(\.\d+)?")
+
+
+def _split_table_row(line):
+    line = line.strip()[1:]
+    if line.endswith("|") and not line.endswith(r"\|"):
+        line = line[:-1]
+    return [c.strip() for c in re.split(r"(?<!\\)\|", line)]
+
+
+def _strip_inline_markdown(text):
+    """セルに入れる前に、太字・リンク・エスケープなどの記号を外す。"""
+    text = re.sub(r"<br\s*/?>", "\n", text)
+    text = re.sub(r"!?\[([^\]]*)\]\(([^)\s]+)[^)]*\)", r"\1 (\2)", text)
+    text = re.sub(r"(\*\*|~~|`)(.+?)\1", r"\2", text)
+    text = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>~])", r"\1", text)
+    return ILLEGAL_CHARACTERS_RE.sub("", text)
+
+
+def parse_markdown(md_text):
+    """Markdownを (表のリスト, 表以外の行のリスト) に分ける。"""
+    lines = md_text.split("\n")
+    tables, body = [], []
+    in_code = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.strip().startswith("```"):
+            in_code = not in_code
+            i += 1
+            continue
+        if in_code or not line.strip().startswith("|"):
+            body.append((line, in_code))
+            i += 1
+            continue
+
+        rows = []
+        while i < len(lines) and lines[i].strip().startswith("|"):
+            cells = _split_table_row(lines[i])
+            # 2行目の区切り行（| --- | --- |）は出力しない
+            if not (len(rows) == 1 and all(TABLE_SEPARATOR_CELL.fullmatch(c) for c in cells)):
+                rows.append(cells)
+            i += 1
+        # 見出しの無いHTML表は空の見出し行が付くので捨てる
+        if rows and not any(rows[0]):
+            rows = rows[1:]
+        if rows:
+            tables.append(rows)
+    return tables, body
+
+
+def _set_cell(cell, text):
+    """数値は数値で入れる。001のような先頭ゼロや長い番号は文字列のまま。"""
+    if len(text) <= 15 and NUMBER_PATTERN.fullmatch(text):
+        number = text.replace(",", "")
+        cell.value = float(number) if "." in number else int(number)
+        if "," in text:
+            decimals = len(number.partition(".")[2])
+            cell.number_format = "#,##0" + ("." + "0" * decimals if decimals else "")
+    else:
+        cell.value = text
+        if text.startswith("="):
+            cell.data_type = "s"  # コピー元の文字列が数式として実行されないように
+
+
+def _display_width(text):
+    """列幅の目安（全角は2文字分）。"""
+    return max(
+        sum(2 if unicodedata.east_asian_width(c) in "FWA" else 1 for c in part)
+        for part in text.split("\n")
+    )
+
+
+def markdown_to_excel(md_text, xlsx_path):
+    """MarkdownをExcelファイルとして保存し、表の数を返す。"""
+    tables, body = parse_markdown(md_text)
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    thin = Side(style="thin", color="888888")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    header_fill = PatternFill("solid", fgColor="DDEBF7")
+
+    for number, rows in enumerate(tables, 1):
+        ws = wb.create_sheet(f"表{number}")
+        col_count = max(len(r) for r in rows)
+        widths = [0] * col_count
+        for r, row in enumerate(rows, 1):
+            for c in range(col_count):
+                text = _strip_inline_markdown(row[c]) if c < len(row) else ""
+                cell = ws.cell(row=r, column=c + 1)
+                _set_cell(cell, text)
+                cell.border = border
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+                if r == 1:
+                    cell.font = Font(bold=True)
+                    cell.fill = header_fill
+                widths[c] = max(widths[c], _display_width(text))
+        for c, width in enumerate(widths, 1):
+            letter = ws.cell(row=1, column=c).column_letter
+            ws.column_dimensions[letter].width = min(max(width + 2, 8), 60)
+        ws.freeze_panes = "A2"
+
+    if any(line.strip() for line, _ in body) or not tables:
+        ws = wb.create_sheet("本文", 0)
+        ws.column_dimensions["A"].width = 100
+        row_number = 0
+        previous_blank = True
+        for line, in_code in body:
+            blank = not line.strip()
+            if blank and previous_blank and not in_code:
+                continue  # 表を抜いた跡などの連続する空行は1つにする
+            previous_blank = blank
+            row_number += 1
+            cell = ws.cell(row=row_number, column=1)
+            heading = None if in_code else re.match(r"(#{1,6})\s+(.*)", line)
+            if in_code:
+                text = ILLEGAL_CHARACTERS_RE.sub("", line)
+            else:
+                text = _strip_inline_markdown(heading.group(2) if heading else line)
+            cell.value = text
+            if text.startswith("="):
+                cell.data_type = "s"
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            if heading:
+                cell.font = Font(bold=True, size=max(16 - 2 * (len(heading.group(1)) - 1), 11))
+
+    wb.save(xlsx_path)
+    return len(tables)
+
+
+# =========================================================
 # GUI
 # =========================================================
 class App:
@@ -394,6 +542,11 @@ class App:
             command=self.save_pdf
         ).pack(side="left", padx=4)
 
+        ttk.Button(
+            top, text="Excelで保存",
+            command=self.save_excel
+        ).pack(side="left", padx=4)
+
         self.status = ttk.Label(root, text=self._status_text(), foreground="#555")
         self.status.pack(fill="x", padx=8)
 
@@ -418,6 +571,7 @@ class App:
         parts.append("pywin32: " + ("OK" if HAVE_WIN32 else "未インストール"))
         parts.append("markdownify: " + ("OK" if HAVE_MARKDOWNIFY else "未インストール（表付きHTML変換不可）"))
         parts.append("markdown(PDF用): " + ("OK" if HAVE_MARKDOWN_LIB else "未インストール"))
+        parts.append("openpyxl(Excel用): " + ("OK" if HAVE_OPENPYXL else "未インストール"))
         parts.append("Edge/Chrome: " + ("OK" if find_browser() else "見つからない"))
         return " / ".join(parts)
 
@@ -525,6 +679,34 @@ class App:
             messagebox.showinfo("完了", f"PDFを保存しました:\n{path}")
         finally:
             self.root.config(cursor="")
+
+    def save_excel(self):
+        text = self.output_box.get("1.0", "end-1c")
+        if not text.strip():
+            messagebox.showinfo("情報", "Excelにする結果がありません。")
+            return
+        if not HAVE_OPENPYXL:
+            messagebox.showerror(
+                "エラー",
+                "openpyxlがインストールされていません。\n"
+                "コマンドプロンプトで下記を実行してください。\n\n"
+                "pip install openpyxl"
+            )
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".xlsx",
+            filetypes=[("Excel", "*.xlsx"), ("すべてのファイル", "*.*")]
+        )
+        if not path:
+            return
+        try:
+            count = markdown_to_excel(text, path)
+        except PermissionError:
+            messagebox.showerror("Excel作成に失敗", "保存できません。同じファイルをExcelで開いていたら閉じてください。")
+        except Exception as e:
+            messagebox.showerror("Excel作成に失敗", str(e))
+        else:
+            messagebox.showinfo("完了", f"Excelを保存しました（表: {count}個）:\n{path}")
 
 
 if __name__ == "__main__":
