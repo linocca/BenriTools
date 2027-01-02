@@ -1,0 +1,19 @@
+インストールコマンド
+
+※事前にPython 3.11以上が必要（Add Python to PATHを有効にする）
+
+①基本
+winget install Git.Git
+winget install OpenJS.NodeJS.LTS
+
+②動画編集用
+winget install Gyan.FFmpeg
+
+※①②の後は、コマンドプロンプトを開き直す
+
+③ GPU版のPyTorch（NVIDIAのGPUがある場合だけ）
+python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
+
+④その他（必須＋任意）
+python -m pip install pillow pymupdf ultralytics opencv-python pyvista pyvistaqt PySide6 yfinance pandas pywin32 markdownify beautifulsoup4 markdown openpyxl pypdf cryptography requests tkinterdnd2
+python -m pip install git+https://github.com/ultralytics/CLIP.git
